@@ -122,13 +122,22 @@ def collate(batch):
         mask[i, :L] = 1
     return {"input_ids": ids, "labels": labels, "attention_mask": mask}
 
-args = TrainingArguments(
+import inspect, math
+total_steps = math.ceil(len(train_ds) / (4 * 4)) * EPOCHS
+arg_kwargs = dict(
     output_dir="ckpt", num_train_epochs=EPOCHS, learning_rate=LR,
     per_device_train_batch_size=4, gradient_accumulation_steps=4,
-    per_device_eval_batch_size=4, warmup_ratio=0.05, lr_scheduler_type="cosine",
-    weight_decay=0.0, fp16=True, logging_steps=10, eval_strategy="epoch",
-    save_strategy="no", report_to="none", seed=SEED, remove_unused_columns=False,
+    per_device_eval_batch_size=4, warmup_steps=max(1, int(0.05 * total_steps)),
+    lr_scheduler_type="cosine", weight_decay=0.0, fp16=True, logging_steps=10,
+    eval_strategy="epoch", save_strategy="no", report_to="none", seed=SEED,
+    remove_unused_columns=False,
 )
+# разные версии transformers принимают разные аргументы — лишние отбрасываем
+allowed = inspect.signature(TrainingArguments.__init__).parameters
+dropped = [k for k in arg_kwargs if k not in allowed]
+if dropped:
+    print("TrainingArguments: пропускаю", dropped)
+args = TrainingArguments(**{k: v for k, v in arg_kwargs.items() if k in allowed})
 trainer = Trainer(model=model, args=args, train_dataset=train_ds, eval_dataset=val_ds,
                   data_collator=collate)
 trainer.train()
