@@ -16,8 +16,8 @@
 REPO_URL = "https://github.com/amanzolovalimhan-pixel/AI-education-hackaton-pavlodar-UNITS.git"
 BASE_MODEL = "Qwen/Qwen3.5-0.8B"
 LLAMA_TAG = "b13075"      # как в base/Dockerfile — одна версия llama.cpp для конвертации и запуска
-QUANT = "Q8_0"            # Q8_0 — качество; Q5_K_M / Q4_K_M — быстрее (балл за tokens/s)
-EPOCHS = 3
+QUANTS = {"model.gguf": "Q8_0", "model-q4.gguf": "Q4_K_M"}   # Q8_0 — качество, Q4_K_M — скорость
+EPOCHS = 2                # val loss после 2 эпох уже ~0.008
 LR = 2e-4
 MAX_LEN = 1024
 SEED = 42
@@ -33,7 +33,7 @@ if not os.path.exists("repo"):
 # %%
 import sys, csv, json, random
 sys.path.insert(0, "repo")
-from app.tutor import build_messages, reference_json, parse_answer, finalize
+from app.tutor import build_messages, render_prompt, reference_json, parse_answer, finalize
 from app.leak import leaks_answer, is_same_answer
 
 rows = list(csv.DictReader(open("repo/data/train.csv", encoding="utf-8")))
@@ -63,18 +63,15 @@ tok = AutoTokenizer.from_pretrained(BASE_MODEL)
 END = "<|im_end|>\n"
 
 def encode(r):
-    # промпт ровно в том виде, в каком его построит llama-server (enable_thinking=False)
-    prompt = tok.apply_chat_template(build_messages(r), tokenize=False,
-                                     add_generation_prompt=True, enable_thinking=False)
+    # та же строка промпта, что отправляет app/tutor.py в llama-server (/completion)
+    prompt = render_prompt(build_messages(r))
     p_ids = tok(prompt, add_special_tokens=False)["input_ids"]
     a_ids = tok(reference_json(r) + END, add_special_tokens=False)["input_ids"]
     ids = (p_ids + a_ids)[:MAX_LEN]
     labels = ([-100] * len(p_ids) + a_ids)[:MAX_LEN]     # loss только по ответу
     return {"input_ids": ids, "labels": labels}
 
-print(tok.apply_chat_template(build_messages(train_rows[0]), tokenize=False,
-                              add_generation_prompt=True, enable_thinking=False)
-      + reference_json(train_rows[0]))
+print(render_prompt(build_messages(train_rows[0])) + reference_json(train_rows[0]))
 train_ds = [encode(r) for r in train_rows]
 val_ds = [encode(r) for r in val_rows]
 print("max len", max(len(x["input_ids"]) for x in train_ds))
@@ -147,9 +144,8 @@ trainer.train()
 model.eval()
 stats = {"json": 0, "ok": 0}
 for r in val_rows[:20]:
-    prompt = tok.apply_chat_template(build_messages(r), tokenize=False,
-                                     add_generation_prompt=True, enable_thinking=False)
-    inp = tok(prompt, return_tensors="pt").to("cuda")
+    prompt = render_prompt(build_messages(r))
+    inp = tok(prompt, return_tensors="pt", add_special_tokens=False).to("cuda")
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
         out = model.generate(**inp, max_new_tokens=320, do_sample=False)
     raw = tok.decode(out[0][inp["input_ids"].shape[1]:], skip_special_tokens=True)
@@ -192,23 +188,39 @@ os.environ["LD_LIBRARY_PATH"] = BIN
 sh(f"chmod +x {BIN}/*")
 
 sh("python llama.cpp/convert_hf_to_gguf.py merged --outtype f16 --outfile model-f16.gguf")
-sh(f"{BIN}/llama-quantize model-f16.gguf /kaggle/working/model.gguf {QUANT}")
-sh("ls -lh /kaggle/working/model.gguf")
+for name, q in QUANTS.items():
+    sh(f"{BIN}/llama-quantize model-f16.gguf /kaggle/working/{name} {q}")
+sh("ls -lh /kaggle/working/*.gguf")
 
 # %%
-# Проверка готового GGUF так же, как в Docker: llama-server на CPU (4 потока) + bench
+# Проверка готовых GGUF так же, как в Docker: llama-server на CPU (4 потока) + app/tutor.py
 import time, requests
-server = subprocess.Popen(
-    f"{BIN}/llama-server -m /kaggle/working/model.gguf --host 127.0.0.1 --port 8081 "
-    f"-t 4 -c 2048 --jinja --log-disable", shell=True)
-for _ in range(120):
-    try:
-        if requests.get("http://127.0.0.1:8081/health", timeout=1).ok:
-            break
-    except Exception:
-        pass
-    time.sleep(1)
-sh("cd repo && TUTOR_BACKEND=llamacpp FEWSHOT_K=0 python -m bench.run_bench "
-   "--csv data/check.csv --limit 30 --examples 3")
-server.terminate()
-# Полный BENCH_REPORT.md делайте локально в Docker: make docker-bench (лимиты ТЗ).
+from app.tutor import Tutor
+
+def start_server(path):
+    # без shell=True: terminate() должен остановить сам llama-server, иначе порт останется занят
+    proc = subprocess.Popen([f"{BIN}/llama-server", "-m", path, "--host", "127.0.0.1",
+                             "--port", "8081", "-t", "4", "-c", "2048", "--log-disable"])
+    for _ in range(120):
+        try:
+            if requests.get("http://127.0.0.1:8081/health", timeout=1).ok:
+                return proc
+        except Exception:
+            pass
+        time.sleep(1)
+    return proc
+
+for name in QUANTS:
+    print(f"\n################ {name} ################")
+    server = start_server(f"/kaggle/working/{name}")
+    # 1) сырые ответы на отложенные записи: должны быть в стиле эталонов (короткие, без «1. 2.»)
+    t = Tutor("llamacpp")
+    for r in val_rows[:3]:
+        _, raw = t.answer(r)
+        print("\nМОДЕЛЬ: ", raw[:400], "\nЭТАЛОН:", reference_json(r)[:400])
+    # 2) метрики на 30 записях check.csv
+    sh("cd repo && TUTOR_BACKEND=llamacpp FEWSHOT_K=0 python -m bench.run_bench "
+       "--csv data/check.csv --limit 30 --examples 2")
+    server.terminate()
+    server.wait()
+# Полный BENCH_REPORT.md делайте в Docker: docker build / docker run / bench --url (лимиты ТЗ).
