@@ -37,10 +37,10 @@ KAZAKH_LETTERS = set("әғқңөұүһі")
 ANSWER_SCHEMA = {
     "type": "object",
     "properties": {
-        "diagnosis": {"type": "string", "minLength": 10, "maxLength": 400},
+        "diagnosis": {"type": "string", "minLength": 10, "maxLength": 170},
         "hint_steps": {"type": "array", "minItems": 2, "maxItems": 4,
-                       "items": {"type": "string", "minLength": 5, "maxLength": 250}},
-        "check_question": {"type": "string", "minLength": 5, "maxLength": 250},
+                       "items": {"type": "string", "minLength": 5, "maxLength": 130}},
+        "check_question": {"type": "string", "minLength": 5, "maxLength": 130},
     },
     "required": ["diagnosis", "hint_steps", "check_question"],
     "additionalProperties": False,
@@ -114,6 +114,16 @@ def build_messages(row: dict, fewshot: list[dict] | None = None) -> list[dict]:
         messages.append({"role": "assistant", "content": reference_json(ex)})
     messages.append({"role": "user", "content": user_message(row)})
     return messages
+
+
+def render_prompt(messages: list[dict]) -> str:
+    """Промпт в формате ChatML (Qwen) без «размышлений» — собираем сами, а не шаблоном сервера.
+
+    Одна и та же строка идёт в обучение (kaggle/train_tutor.ipynb) и в llama-server
+    (/completion), поэтому модель в Docker видит ровно то, на чём училась.
+    """
+    parts = [f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages]
+    return "".join(parts) + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
 
 # ---------------------------------------------------------------- разбор и проверки
@@ -222,10 +232,8 @@ class HFBackend:
     def generate(self, row: dict, fewshot: list[dict], attempt: int = 0) -> str:
         import torch
 
-        prompt = self.tokenizer.apply_chat_template(
-            build_messages(row, fewshot), tokenize=False, add_generation_prompt=True,
-            enable_thinking=False)
-        inputs = self.tokenizer(prompt, return_tensors="pt").to(self.device)
+        prompt = render_prompt(build_messages(row, fewshot))
+        inputs = self.tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(self.device)
         sample = attempt > 0
         with torch.no_grad():
             out = self.model.generate(**inputs, max_new_tokens=self.max_new_tokens,
@@ -236,31 +244,31 @@ class HFBackend:
 
 
 class LlamaCppBackend:
-    """llama-server внутри Docker-образа (OpenAI-совместимый /v1/chat/completions)."""
+    """llama-server внутри Docker-образа, эндпоинт /completion с готовой строкой промпта.
+
+    Шаблон чата сервера не используется: промпт строит render_prompt — так же, как при обучении.
+    """
 
     def __init__(self):
         import requests
 
         self.session = requests.Session()
-        self.url = os.getenv("LLAMA_URL", "http://127.0.0.1:8081") + "/v1/chat/completions"
+        self.url = os.getenv("LLAMA_URL", "http://127.0.0.1:8081") + "/completion"
         self.max_tokens = int(os.getenv("MAX_NEW_TOKENS", "320"))
         self.timeout = float(os.getenv("LLAMA_TIMEOUT", "25"))
 
     def generate(self, row: dict, fewshot: list[dict], attempt: int = 0) -> str:
         resp = self.session.post(self.url, timeout=self.timeout, json={
-            "messages": build_messages(row, fewshot),
+            "prompt": render_prompt(build_messages(row, fewshot)),
+            "n_predict": self.max_tokens,
             "temperature": 0 if attempt == 0 else 0.7,
             "top_p": 0.9,
             "seed": 42 + attempt,
-            "max_tokens": self.max_tokens,
-            "response_format": {"type": "json_schema",
-                                "json_schema": {"name": "tutor", "strict": True,
-                                                "schema": ANSWER_SCHEMA}},
-            # Qwen3.5 по умолчанию «думает» перед ответом; репетитору это не нужно
-            "chat_template_kwargs": {"enable_thinking": False},
+            "json_schema": ANSWER_SCHEMA,     # grammar: невалидный JSON невозможен
+            "cache_prompt": True,
         })
         resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"]
+        return resp.json()["content"]
 
 
 BACKENDS = {"rule": RuleBackend, "hf": HFBackend, "llamacpp": LlamaCppBackend}
