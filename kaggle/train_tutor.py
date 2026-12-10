@@ -164,12 +164,35 @@ merged = model.merge_and_unload()
 merged = merged.to(torch.float16)
 merged.save_pretrained("merged", safe_serialization=True)
 tok.save_pretrained("merged")
-# недостающие конфиги (processor, chat_template и т.п.) берём из оригинала
+# недостающие конфиги (processor, chat_template и т.п.) берём из оригинала.
+# ВАЖНО: папка кэша содержит и базовые веса — их НЕ копируем, иначе конвертер
+# прочитает базовые веса поверх дообученных (GGUF окажется базовой моделью).
 src = snapshot_download(BASE_MODEL, allow_patterns=["*.json", "*.jinja", "*.txt", "*.model"])
 for f in glob.glob(f"{src}/*"):
-    dst = os.path.join("merged", os.path.basename(f))
+    name = os.path.basename(f)
+    if name.endswith((".safetensors", ".bin", ".safetensors.index.json", ".bin.index.json")):
+        continue
+    dst = os.path.join("merged", name)
     if not os.path.exists(dst):
         shutil.copy(f, dst)
+print("merged/:", sorted(os.listdir("merged")))
+weights = [f for f in os.listdir("merged") if f.endswith(".safetensors")]
+assert weights == ["model.safetensors"] or all("-of-" in w for w in weights), weights
+
+# проверка: сохранённые веса должны отличаться от базовых
+from safetensors import safe_open
+base_dir = snapshot_download(BASE_MODEL, allow_patterns=["*.safetensors"])
+def first_tensor(files, suffix):
+    for f in files:
+        with safe_open(f, "pt") as s:
+            for k in s.keys():
+                if k.endswith(suffix) and "visual" not in k:
+                    return s.get_tensor(k).float()
+suf = "layers.0.mlp.down_proj.weight"
+d = (first_tensor(glob.glob("merged/*.safetensors"), suf)
+     - first_tensor(glob.glob(f"{base_dir}/*.safetensors"), suf)).abs().max().item()
+print("merged vs base max|diff| =", d)
+assert d > 0, "merged совпадает с базовой моделью — дообучение не сохранилось"
 del model, merged, trainer
 torch.cuda.empty_cache()
 
